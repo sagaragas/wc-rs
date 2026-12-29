@@ -247,10 +247,11 @@ unsafe fn count_words_lines_avx2(data: &[u8]) -> (u64, u64) {
     use std::arch::x86_64::*;
     let mut words: u64 = 0;
     let mut lines: u64 = 0;
-    let mut prev_not_word_carry: u32 = 1;
+    let mut in_word = false;
+    let x08 = _mm256_set1_epi8(0x08i8);
+    let x0e = _mm256_set1_epi8(0x0Ei8);
     let x20 = _mm256_set1_epi8(0x20i8);
-    let xc1 = _mm256_set1_epi8(0xC1u8 as i8);
-    let xf5 = _mm256_set1_epi8(0xF5u8 as i8);
+    let x7f = _mm256_set1_epi8(0x7Fi8);
     let newline = _mm256_set1_epi8(b'\n' as i8);
     let chunks = data.chunks_exact(32);
     let remainder = chunks.remainder();
@@ -258,26 +259,35 @@ unsafe fn count_words_lines_avx2(data: &[u8]) -> (u64, u64) {
         let v = _mm256_loadu_si256(chunk.as_ptr() as *const __m256i);
         let nl_vec = _mm256_cmpeq_epi8(v, newline);
         lines += (_mm256_movemask_epi8(nl_vec) as u32).count_ones() as u64;
+
         let gt_x20 = _mm256_cmpgt_epi8(v, x20);
-        let gt_xc1 = _mm256_cmpgt_epi8(v, xc1);
-        let lt_xf5 = _mm256_cmpgt_epi8(xf5, v);
-        let utf8_lead = _mm256_and_si256(gt_xc1, lt_xf5);
-        let word_vec = _mm256_or_si256(gt_x20, utf8_lead);
+        let is_7f = _mm256_cmpeq_epi8(v, x7f);
+        let word_vec = _mm256_andnot_si256(is_7f, gt_x20);
+        let gt_x08 = _mm256_cmpgt_epi8(v, x08);
+        let lt_x0e = _mm256_cmpgt_epi8(x0e, v);
+        let ctrl_ws = _mm256_and_si256(gt_x08, lt_x0e);
+        let is_space = _mm256_cmpeq_epi8(v, x20);
+        let ws_vec = _mm256_or_si256(ctrl_ws, is_space);
+        let safe_vec = _mm256_or_si256(word_vec, ws_vec);
+
+        // The vector fast path is valid only for printable ASCII words and
+        // GNU wc whitespace. Fall back to the scalar classifier for any
+        // chunk containing UTF-8, control bytes, DEL, or invalid bytes.
+        if _mm256_movemask_epi8(safe_vec) as u32 != u32::MAX {
+            for &b in chunk {
+                update_word_state(b, &mut in_word, &mut words);
+            }
+            continue;
+        }
+
         let word_bits = _mm256_movemask_epi8(word_vec) as u32;
-        let prev_not_word = ((!word_bits) << 1) | prev_not_word_carry;
+        let prev_not_word = ((!word_bits) << 1) | if in_word { 0 } else { 1 };
         words += (prev_not_word & word_bits).count_ones() as u64;
-        prev_not_word_carry = if word_bits & (1 << 31) != 0 { 0 } else { 1 };
+        in_word = word_bits & (1 << 31) != 0;
     }
-    let mut prev_was_space = prev_not_word_carry != 0;
     for &b in remainder {
         if b == b'\n' { lines += 1; }
-        let class = BYTE_CLASS[b as usize];
-        if class & IS_WHITESPACE != 0 {
-            prev_was_space = true;
-        } else if class & IS_WORD != 0 {
-            if prev_was_space { words += 1; }
-            prev_was_space = false;
-        }
+        update_word_state(b, &mut in_word, &mut words);
     }
     (words, lines)
 }
@@ -287,33 +297,39 @@ unsafe fn count_words_lines_avx2(data: &[u8]) -> (u64, u64) {
 unsafe fn count_words_sse2(data: &[u8]) -> u64 {
     use std::arch::x86_64::*;
     let mut words: u64 = 0;
-    let mut prev_not_word_carry: u32 = 1;
+    let mut in_word = false;
+    let x08 = _mm_set1_epi8(0x08i8);
+    let x0e = _mm_set1_epi8(0x0Ei8);
     let x20 = _mm_set1_epi8(0x20i8);
-    let xc1 = _mm_set1_epi8(0xC1u8 as i8);
-    let xf5 = _mm_set1_epi8(0xF5u8 as i8);
+    let x7f = _mm_set1_epi8(0x7Fi8);
     let chunks = data.chunks_exact(16);
     let remainder = chunks.remainder();
     for chunk in chunks {
         let v = _mm_loadu_si128(chunk.as_ptr() as *const __m128i);
         let gt_x20 = _mm_cmpgt_epi8(v, x20);
-        let gt_xc1 = _mm_cmpgt_epi8(v, xc1);
-        let lt_xf5 = _mm_cmplt_epi8(v, xf5);
-        let utf8_lead = _mm_and_si128(gt_xc1, lt_xf5);
-        let word_vec = _mm_or_si128(gt_x20, utf8_lead);
-        let word_bits = _mm_movemask_epi8(word_vec) as u32;
-        let prev_not_word = ((!word_bits) << 1) | prev_not_word_carry;
-        words += (prev_not_word & word_bits).count_ones() as u64;
-        prev_not_word_carry = if word_bits & (1 << 15) != 0 { 0 } else { 1 };
-    }
-    let mut prev_was_space = prev_not_word_carry != 0;
-    for &b in remainder {
-        let class = BYTE_CLASS[b as usize];
-        if class & IS_WHITESPACE != 0 {
-            prev_was_space = true;
-        } else if class & IS_WORD != 0 {
-            if prev_was_space { words += 1; }
-            prev_was_space = false;
+        let is_7f = _mm_cmpeq_epi8(v, x7f);
+        let word_vec = _mm_andnot_si128(is_7f, gt_x20);
+        let gt_x08 = _mm_cmpgt_epi8(v, x08);
+        let lt_x0e = _mm_cmpgt_epi8(x0e, v);
+        let ctrl_ws = _mm_and_si128(gt_x08, lt_x0e);
+        let is_space = _mm_cmpeq_epi8(v, x20);
+        let ws_vec = _mm_or_si128(ctrl_ws, is_space);
+        let safe_vec = _mm_or_si128(word_vec, ws_vec);
+
+        if (_mm_movemask_epi8(safe_vec) as u32 & 0xFFFF) != 0xFFFF {
+            for &b in chunk {
+                update_word_state(b, &mut in_word, &mut words);
+            }
+            continue;
         }
+
+        let word_bits = _mm_movemask_epi8(word_vec) as u32 & 0xFFFF;
+        let prev_not_word = ((!word_bits) << 1) | if in_word { 0 } else { 1 };
+        words += (prev_not_word & word_bits & 0xFFFF).count_ones() as u64;
+        in_word = word_bits & (1 << 15) != 0;
+    }
+    for &b in remainder {
+        update_word_state(b, &mut in_word, &mut words);
     }
     words
 }
@@ -558,5 +574,81 @@ mod tests {
     fn wide_char_display_width() {
         let c = count_str("\u{754C}\n", all_flags()); // 界 is width 2
         assert_eq!(c.max_line_len, 2);
+    }
+
+    fn word_flags() -> CountFlags {
+        CountFlags { lines: true, words: true, bytes: true, chars: false, max_line_len: false }
+    }
+
+    fn assert_simd_matches_scalar(data: &[u8]) {
+        let flags = word_flags();
+        let scalar = count_reader(data, flags).unwrap();
+        let simd = count_bytes(data, flags);
+        assert_eq!(
+            (simd.lines, simd.words, simd.bytes),
+            (scalar.lines, scalar.words, scalar.bytes),
+            "count_bytes mismatch on {} bytes",
+            data.len()
+        );
+
+        let scalar_words = count_words_scalar(data);
+        let scalar_lines = memchr::memchr_iter(b'\n', data).count() as u64;
+        assert_eq!(simd.words, scalar_words);
+
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            assert_eq!(count_words_sse2(data), scalar_words);
+            if is_x86_feature_detected!("avx2") {
+                assert_eq!(count_words_lines_avx2(data), (scalar_words, scalar_lines));
+            }
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_on_long_utf8() {
+        let naive = "naïve ".repeat(10);
+        assert!(naive.len() > 32);
+        assert_eq!(count_words_scalar(naive.as_bytes()), 10);
+        assert_simd_matches_scalar(naive.as_bytes());
+
+        let mixed = "日本語 naïve café ".repeat(8);
+        assert!(mixed.len() > 64);
+        assert_eq!(count_words_scalar(mixed.as_bytes()), 24);
+        assert_simd_matches_scalar(mixed.as_bytes());
+    }
+
+    #[test]
+    fn simd_matches_scalar_on_controls_and_del() {
+        let mut ctrl = b"hello\x01world".to_vec();
+        ctrl.extend_from_slice(&[b' '; 27]);
+        assert!(ctrl.len() > 32);
+        assert_eq!(count_words_scalar(&ctrl), 1);
+        assert_simd_matches_scalar(&ctrl);
+
+        let del = vec![0x7f; 40];
+        assert_eq!(count_words_scalar(&del), 0);
+        assert_simd_matches_scalar(&del);
+
+        let mut mixed = vec![b'a'; 31];
+        mixed.extend_from_slice(&[0x00, 0x01, b'\n', 0x7f]);
+        mixed.extend_from_slice(&[b'b'; 40]);
+        mixed.extend_from_slice(b" tail\n");
+        assert_simd_matches_scalar(&mixed);
+    }
+
+    #[test]
+    fn simd_matches_scalar_across_byte_ranges() {
+        let mut data: Vec<u8> = (0..=255u8).collect();
+        assert_simd_matches_scalar(&data);
+        data.reverse();
+        assert_simd_matches_scalar(&data);
+
+        for len in [32usize, 33, 63, 64, 65, 127, 128, 255] {
+            let mut pattern = Vec::with_capacity(len);
+            for i in 0..len {
+                pattern.push(((i * 37 + 11) % 256) as u8);
+            }
+            assert_simd_matches_scalar(&pattern);
+        }
     }
 }

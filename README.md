@@ -75,9 +75,10 @@ wc-rs -lw *.txt
 
 ## Correctness
 
-Output matches GNU wc on well-formed text inputs. Verified with 13 parity tests covering:
+Output matches GNU wc on well-formed text inputs. Verified with 18 parity tests covering:
 - Empty files, single/multi-line, no trailing newline
 - UTF-8 text (including combining marks and wide characters for `-L`)
+- Long UTF-8, control-byte, NUL and DEL inputs larger than the SIMD vector width
 - Binary data, control characters
 - Tab handling for max-line-length
 - Multi-file totals, stdin input
