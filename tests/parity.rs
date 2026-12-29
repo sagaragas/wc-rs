@@ -133,6 +133,31 @@ fn parity_utf8() {
 }
 
 #[test]
+fn parity_utf8_long() {
+    let data = "naïve ".repeat(10);
+    assert_parity(data.as_bytes(), &[&[], &["-w"], &["-c"], &["-m"]]);
+}
+
+#[test]
+fn parity_multibyte_utf8_long() {
+    let data = "日本語 naïve café ".repeat(8);
+    assert_parity(data.as_bytes(), &[&[], &["-w"], &["-c"], &["-m"]]);
+}
+
+#[test]
+fn parity_controls_and_del_long() {
+    let mut ctrl = b"hello\x01world".to_vec();
+    ctrl.extend_from_slice(&[b' '; 27]);
+    assert_parity(&ctrl, &[&[], &["-w"], &["-c"], &["-m"]]);
+
+    let mut mixed = vec![b'a'; 31];
+    mixed.extend_from_slice(&[0x00, 0x01, b'\n', 0x7f]);
+    mixed.extend_from_slice(&[b'b'; 40]);
+    mixed.extend_from_slice(b" tail\n");
+    assert_parity(&mixed, &[&[], &["-w"], &["-l"], &["-c"]]);
+}
+
+#[test]
 fn parity_stdin() {
     let input = b"hello world\nfoo bar baz\n";
 
